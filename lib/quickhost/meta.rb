@@ -41,6 +41,7 @@ module Quickhost
       revision: "quickhost.revision",  # short commit sha that is live
       auto: "quickhost.auto",          # "true" when the updater should redeploy new commits
       auth: "quickhost.auth",          # htpasswd line; present = the site is private
+      analytics: "quickhost.analytics", # "off" when the site opted out of visitor counting
       options: "quickhost.options"     # JSON of the deploy flags (build, dir, spa, node_image)
     }.freeze
 
@@ -48,6 +49,7 @@ module Quickhost
 
     def initialize(**fields)
       @options = {}
+      @analytics = true
       fields.each { |k, v| public_send("#{k}=", v) }
     end
 
@@ -60,13 +62,15 @@ module Quickhost
         {}
       end
       new(host: get[:host], repo: get[:repo], branch: get[:branch], revision: get[:revision],
-          auto: get[:auto] == "true", auth: get[:auth], options: options.is_a?(Hash) ? options : {})
+          auto: get[:auto] == "true", auth: get[:auth], analytics: get[:analytics] != "off",
+          options: options.is_a?(Hash) ? options : {})
     end
 
     def to_labels
       {
         LABELS[:host] => host, LABELS[:repo] => repo, LABELS[:branch] => branch, LABELS[:revision] => revision,
         LABELS[:auto] => (auto ? "true" : nil), LABELS[:auth] => auth,
+        LABELS[:analytics] => (analytics == false ? "off" : nil),
         LABELS[:options] => (options.nil? || options.empty? ? nil : JSON.generate(options))
       }.reject { |_, v| v.to_s.empty? }
     end
@@ -74,17 +78,27 @@ module Quickhost
     def private? = !auth.to_s.empty?
     def user = private? ? auth.split(":", 2).first : nil
     def auto? = auto == true
+    def analytics? = analytics != false
     def source_label = repo && "#{repo}#{branch ? " (#{branch})" : ''}"
   end
 
   # One deployed site, read back from `docker inspect`.
-  SiteInfo = Struct.new(:name, :container, :image, :state, :created, :meta, keyword_init: true) do
+  # counter_ready: the image can add the visitor counter (built by quickhost 0.4 or later).
+  # counter: the dashboard URL the container reports visits to (its QH_ANALYTICS), if any.
+  SiteInfo = Struct.new(:name, :container, :image, :state, :created, :meta, :counter_ready, :counter,
+                        keyword_init: true) do
     def self.from_inspect(data)
       labels = data.dig("Config", "Labels") || {}
+      env = data.dig("Config", "Env") || []
+      ready = labels[BuildContext::COUNTER_LABEL] == "1"   # containers inherit their image's labels
       new(name: labels[Site::LABEL], container: data["Name"].to_s.delete_prefix("/"),
           image: data.dig("Config", "Image").to_s, state: data.dig("State", "Status").to_s,
-          created: data["Created"].to_s, meta: Meta.from_labels(labels))
+          created: data["Created"].to_s, meta: Meta.from_labels(labels), counter_ready: ready,
+          counter: env.find { |e| e.start_with?("QH_ANALYTICS=") }&.delete_prefix("QH_ANALYTICS=").then { |v| v.to_s.empty? ? nil : v })
     end
+
+    def counter_ready? = counter_ready == true
+    def counted? = counter_ready? && !counter.nil?
 
     def running? = state == "running"
     def tag = image.include?(":") ? image.split(":").last : nil
@@ -101,7 +115,8 @@ module Quickhost
     def to_h(scheme)
       { name: name, url: "#{scheme}://#{host}", host: host, state: state, container: container,
         version: tag, deployed_at: deployed_at&.utc&.iso8601, private: meta.private?, user: meta.user,
-        auto: meta.auto?, repo: meta.repo, branch: meta.branch, revision: meta.revision }
+        auto: meta.auto?, analytics: meta.analytics?, counted: counted?,
+        repo: meta.repo, branch: meta.branch, revision: meta.revision }
     end
   end
 end

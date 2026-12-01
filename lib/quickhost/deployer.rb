@@ -16,6 +16,9 @@ module Quickhost
     attr_reader :credentials
     # Settings (Meta) the last deploy or change left the site with.
     attr_reader :meta
+    # Whether the last deploy or change started the site with the visitor counter on, and
+    # whether it was asked to but the version is too old to have it.
+    attr_reader :counted, :counter_missing
 
     def preflight!
       step "Checking #{@config.server}"
@@ -38,6 +41,7 @@ module Quickhost
       @meta = meta = Meta.new(host: site.host, revision: source.revision, options: site.persisted_options,
                               repo: track && track[:repo], branch: track && track[:branch])
       meta.auto = resolve_auto(site, current, meta)
+      meta.analytics = site.analytics.nil? ? current.analytics? : site.analytics
       meta.auth = resolve_auth(current, private: site.private, user: user, password: password)
 
       tag = version_tag(source.revision)
@@ -50,7 +54,8 @@ module Quickhost
       pack(ctx.dir, tarball)
 
       step "Building #{image_ref} on #{@config.server} (#{describe_mode(site)})"
-      build = docker("build", "-t", image_ref, "--label", "#{Site::LABEL}=#{site.name}", "-",
+      build = docker("build", "-t", image_ref, "--label", "#{Site::LABEL}=#{site.name}",
+                     "--label", "#{BuildContext::COUNTER_LABEL}=1", "-",
                      input: tarball, stream: @verbose, allow_fail: true)
       unless build.ok?
         tail = (build.out + build.err).lines.last(25).map { |l| "  │ #{l}" }.join
@@ -104,7 +109,10 @@ module Quickhost
     #   private: true/false   password protect or open up (true always sets a password:
     #                         the one given, or a new generated one)
     #   auto:    true/false   follow new commits or not
-    def reconfigure(site_name, private: nil, user: nil, password: nil, auto: nil)
+    #   analytics: true/false count visitors on the dashboard or not
+    # With nothing to change it restarts the site as it is, which picks up the dashboard
+    # starting or stopping.
+    def reconfigure(site_name, private: nil, user: nil, password: nil, auto: nil, analytics: nil)
       @credentials = nil
       site = StubSite.new(site_name, @config)
       info = site_info(site.name) or raise Error, "No site named #{site.name}. See: quickhost list"
@@ -120,6 +128,7 @@ module Quickhost
         meta.auto = auto
       end
       meta.auth = resolve_auth(info.meta, private: private, user: user, password: password, fresh: true) unless private.nil?
+      meta.analytics = analytics unless analytics.nil?
 
       site.host_override = meta.host
       container = "#{site.service}-#{info.tag}-c#{Time.now.utc.strftime('%H%M%S')}"
@@ -179,12 +188,22 @@ module Quickhost
       proxy("list", allow_fail: true).out
     end
 
+    # The dashboard's URL when it's running, else nil. Looked up once per Deployer.
+    def analytics_url
+      return @analytics_url if defined?(@analytics_url)
+
+      @analytics_url = AnalyticsService.new(config: @config, remote: @remote, out: @out).url
+    end
+
     private
 
     def start_and_route(site, image_ref, container, meta)
-      step "Starting #{container}#{meta.private? ? ' (private)' : ''}"
+      counter = meta.analytics? ? analytics_url : nil
+      notes = [("private" if meta.private?), ("counting visitors" if counter)].compact
+      step "Starting #{container}#{notes.empty? ? '' : " (#{notes.join(', ')})"}"
       settings = meta.to_labels.flat_map { |key, value| ["--label", "#{key}=#{value}"] }
       settings += ["-e", "QH_AUTH=#{meta.auth}"] if meta.private?
+      settings += ["-e", "QH_ANALYTICS=#{counter}"] if counter
       docker("run", "-d", "--name", container,
              "--network", @config.network,
              "--restart", "unless-stopped",
@@ -192,6 +211,13 @@ module Quickhost
              *settings,
              image_ref)
       verify_private!(site, container) if meta.private?
+      @counted = !counter.nil?
+      @counter_missing = counter && !container_has?(container, BuildContext::ANALYTICS_CONF)
+      if @counter_missing
+        @counted = false
+        @out.puts "⚠ #{site.name}'s version was built before quickhost counted visitors, so it won't show on " \
+                  "the dashboard until you redeploy it."
+      end
 
       step "Routing https://#{site.host} → #{container}"
       args = ["deploy", site.service, "--target", "#{container}:80", "--host", site.host]
@@ -210,13 +236,18 @@ module Quickhost
     # password. Versions built before quickhost 0.3 don't have the auth script and would
     # otherwise come up public.
     def verify_private!(site, container)
-      wait = "for i in 1 2 3 4 5 6 7 8 9 10; do test -s #{BuildContext::AUTH_CONF} && exit 0; sleep 0.5; done; exit 1"
-      return if docker("exec", container, "sh", "-c", wait, allow_fail: true).ok?
+      return if container_has?(container, BuildContext::AUTH_CONF)
 
       docker("rm", "-f", container, allow_fail: true)
       raise Error, "Couldn't turn on password protection for #{site.name}: this version was built before " \
                    "quickhost supported private sites. Redeploy it with `quickhost deploy … --private`. " \
                    "Nothing has changed on the server."
+    end
+
+    # Waits up to 5s for the container's start script to write a settings file.
+    def container_has?(container, file)
+      wait = "for i in 1 2 3 4 5 6 7 8 9 10; do test -s #{file} && exit 0; sleep 0.5; done; exit 1"
+      docker("exec", container, "sh", "-c", wait, allow_fail: true).ok?
     end
 
     # nil when the site should be public, else its htpasswd line.

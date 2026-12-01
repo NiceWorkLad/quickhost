@@ -57,8 +57,9 @@ module Quickhost
         # Private sites stay off the page: it's public, and they'd only show a password prompt.
         secret = @routes_from.respond_to?(:sites) ? @routes_from.sites.select { |i| i.meta.private? } : []
         secret = secret.flat_map { |i| ["#{Site::SERVICE_PREFIX}#{i.name}", i.host] }
+        # …and so does the analytics dashboard, which is only a login page to anyone else.
         routes.reject! do |r|
-          r[:service] == "#{Site::SERVICE_PREFIX}#{name}" || r[:host] == host ||
+          r[:service] == "#{Site::SERVICE_PREFIX}#{name}" || r[:host] == host || r[:service] == AnalyticsService::SERVICE ||
             secret.include?(r[:service]) || secret.include?(r[:host]) || self.class.keys_for(r).intersect?(hidden)
         end
         threads = routes.map { |r| Thread.new { describe(r) } }

@@ -75,6 +75,7 @@ quickhost deploy --dry-run             # show the server commands, change nothin
 
 quickhost deploy --private             # ask visitors for a password (see "Private sites")
 quickhost deploy owner/repo --auto     # redeploy by itself on new commits (see "Auto-updates")
+quickhost deploy --no-analytics        # leave this site off the visitor dashboard (see "Visitor analytics")
 
 quickhost list                         # every site: URL, version, age, state, access, auto-updates
 quickhost status ball-game             # everything about one site, plus a live check
@@ -84,15 +85,17 @@ quickhost rollback ball-game           # back to the previous version
 quickhost rollback ball-game --to 20261110143000-5af19fc
 quickhost remove ball-game             # take it offline and delete images
 quickhost hub                          # link page of every site → sites.whittleadams.com
+quickhost analytics start              # visitor dashboard → stats.whittleadams.com
+quickhost traffic                      # every request in the last 24h: people vs bots, per site
 ```
 
 ### Looking at what's running
 
 ```
 $ quickhost list
-NAME       URL                                 VERSION                 DEPLOYED  STATE    ACCESS   AUTO
-ball-game  https://ball-game.whittleadams.com  20261110143000-5af19fc  6d ago    running  private  on
-notes      https://notes.whittleadams.com      20261115090000          2d ago    running  public   -
+NAME       URL                                 VERSION                 DEPLOYED  STATE    ACCESS   AUTO  STATS
+ball-game  https://ball-game.whittleadams.com  20261110143000-5af19fc  6d ago    running  private  on    on
+notes      https://notes.whittleadams.com      20261115090000          2d ago    running  public   -     off
 
 $ quickhost status ball-game
 ball-game
@@ -103,6 +106,7 @@ ball-game
   Source       https://github.com/NiceWorkLad/Ball-Game.git @ 5af19fc
   Access       private (user: louis)
   Auto-update  on — updater checks every 5m
+  Visitors     counted
   Route        qh-ball-game → running
   Versions     20261110143000-5af19fc  ← live
                20261101120000-aaa1111
@@ -111,7 +115,8 @@ ball-game
 `status` fetches the site the way a visitor would, so it also tells you if a private site is
 answering without a password. `Versions` are what `rollback --to` accepts. Both commands take
 `--json` for scripts. In the `AUTO` column, `-` means the site wasn't deployed from a git remote,
-so there is nothing to follow.
+so there is nothing to follow. In `STATS`, `on` means the visitor dashboard counts the site, `off` that
+you turned it off for that site, and `-` that it isn't counted (no dashboard, or the site needs a redeploy).
 
 ### Private sites
 
@@ -185,6 +190,68 @@ Things to know:
 - After upgrading quickhost, run `quickhost auto start` again to give the updater the new version.
   `quickhost auto` tells you when they differ.
 
+### Visitor analytics
+
+A dashboard of who visits your sites, at `https://stats.whittleadams.com`, behind a login. It's
+[GoatCounter](https://www.goatcounter.com), self-hosted next to your sites: no cookies, no
+third parties, and the data stays on srv-01.
+
+```bash
+quickhost analytics start              # once: install it, prints the login
+quickhost analytics open               # open the dashboard
+quickhost analytics                    # is it running, and which sites are counted?
+quickhost analytics off notes          # stop counting one site (on to count it again)
+quickhost analytics password           # set a new login password (or --password PW)
+quickhost analytics stop               # take it down; counts are kept for next time
+```
+
+`start` takes `--email` (the login; default `quickhost@<base_domain>`), `--password` (or
+`QUICKHOST_PASSWORD`; otherwise one is generated and shown once) and `--name`/`--domain` to put it
+somewhere other than `stats.<base_domain>`. Running it again restarts or upgrades the dashboard
+and keeps its data and login. With `--name` it moves the dashboard, and every site follows.
+
+**Every site is on one dashboard.** Pages show up as `ball-game.whittleadams.com/about`, so type a
+site's name in the dashboard's filter box to see only that site.
+
+**Bots are left out.** Every page gets GoatCounter's small script, so a visit only counts if it runs
+JavaScript, which most bots never do. GoatCounter also throws away visits from known bot user agents
+and from automated browsers (headless Chrome, Selenium, Puppeteer…). So the dashboard counts people.
+It keeps no record of bots, which is what `quickhost traffic` is for:
+
+```
+$ quickhost traffic
+Last 24h
+
+SITE               PAGE VIEWS  VISITORS  BOT REQUESTS  TOP BOTS
+wealth-projection  156         67        598           scanner 492, l9scan 62, Go-http-client 25
+task_tracker-web   16          14        528           scanner 447, GPTBot 30, Googlebot 19
+sites              12          5         598           scanner 596, CensysInspect 1, HeadlessChrome 1
+
+359 more requests weren't for any site (scanners trying the server's IP or random hosts).
+
+$ quickhost traffic sites --since 7d     # one site: top pages, which bots, what scanners looked for
+```
+
+`traffic` reads kamal-proxy's request log, so it covers everything kamal-proxy routes, Kamal apps
+included, and needs no setup. Two limits: "people" there just means a browser user agent loading
+a page (some bots fake one), so the dashboard's numbers are the accurate ones; and kamal-proxy only
+keeps about two days of log, which `traffic` tells you when you ask for more.
+
+How it works: the dashboard is a GoatCounter container (`qh-analytics`, data in the
+`qh-analytics-data` volume) routed by kamal-proxy like a site. When a site's container starts while
+the dashboard is running, nginx adds the counter `<script>` before `</head>` on every HTML page as
+it serves it. Your repos are never changed. Turning counting on or off restarts the same version
+with zero downtime, like `quickhost private`.
+
+- Sites deployed with quickhost 0.3 or older can't be counted until they're redeployed once.
+  `quickhost analytics` lists them. `quickhost update NAME --force` redeploys a site from its repo.
+- Single-page apps (`--spa`) count the first page of a visit, not navigation inside the app.
+- A site with its own Content-Security-Policy has to allow `stats.whittleadams.com` in
+  `script-src` and `connect-src`.
+- Kamal apps aren't counted (quickhost doesn't serve them), but they show up in `traffic`.
+- After upgrading quickhost, run `quickhost auto start` again, or sites the updater redeploys
+  stop being counted.
+
 ### The hub page
 
 `quickhost hub` builds a link-tree page of everything kamal-proxy is routing: quickhost sites
@@ -240,6 +307,7 @@ spa: true
 # node_image: node:20-alpine
 # private: true              # password protected (the password itself is never stored in the repo)
 # auto: true                 # follow new commits
+# analytics: false           # leave this site off the visitor dashboard
 ```
 
 ## Global config
@@ -255,6 +323,7 @@ tls: true
 keep_images: 3
 private_user: quickhost      # default username for private sites
 auto_interval: 300           # seconds between the updater's checks
+analytics_name: stats        # `quickhost analytics start` lands on <analytics_name>.<base_domain>
 ```
 
 Any key can be overridden for one run with `QUICKHOST_<KEY>`, e.g.

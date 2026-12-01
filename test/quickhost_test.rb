@@ -319,6 +319,74 @@ class DeployerTest < Minitest::Test
     assert_equal "u", sites.first.meta.user
   end
 
+  def dashboard_running(host = "stats.whittleadams.com")
+    @remote.responses["quickhost.analytics.host"] = R.new(true, "running|#{host}\n", "")
+  end
+
+  def test_deploy_counts_visitors_when_the_dashboard_runs
+    dashboard_running
+    root = repo("index.html" => "hi")
+    @deployer.deploy(Quickhost::Site.new(root: root, config: config, fallback_name: "blog"), source_for(root))
+    log = @remote.log.join("\n")
+    assert_includes log, "--label quickhost.counter=1 -"
+    run = @remote.log.find { |c| c.start_with?("docker run") }
+    assert_includes run, "-e QH_ANALYTICS=https://stats.whittleadams.com"
+    refute_includes run, "quickhost.analytics=off"
+    assert @deployer.counted
+    assert log.index("test -s /etc/nginx/quickhost/analytics.conf") < log.index("kamal-proxy deploy")
+  end
+
+  def test_no_counter_without_a_dashboard
+    root = repo("index.html" => "hi")
+    @deployer.deploy(Quickhost::Site.new(root: root, config: config, fallback_name: "blog"), source_for(root))
+    refute_includes @remote.log.join("\n"), "QH_ANALYTICS"
+    refute @deployer.counted
+  end
+
+  def test_analytics_opt_out_sticks_until_turned_back_on
+    dashboard_running
+    root = repo("index.html" => "hi")
+    site = Quickhost::Site.new(root: root, config: config, options: { analytics: false }, fallback_name: "blog")
+    @deployer.deploy(site, source_for(root))
+    run = @remote.log.find { |c| c.start_with?("docker run") }
+    assert_includes run, "--label quickhost.analytics=off"
+    refute_includes run, "QH_ANALYTICS"
+
+    @remote.log.clear
+    live("blog", "1", "quickhost.analytics" => "off")
+    @deployer.deploy(Quickhost::Site.new(root: root, config: config, fallback_name: "blog"), source_for(root))
+    refute_includes @remote.log.find { |c| c.start_with?("docker run") }, "QH_ANALYTICS"
+
+    @remote.log.clear
+    @deployer.reconfigure("blog", analytics: true)
+    run = @remote.log.find { |c| c.start_with?("docker run") }
+    assert_includes run, "QH_ANALYTICS=https://stats.whittleadams.com"
+    refute_includes run, "quickhost.analytics=off"
+  end
+
+  def test_old_version_without_counter_still_starts_with_a_warning
+    dashboard_running
+    live("old", "1", "quickhost.host" => "old.whittleadams.com")
+    @remote.responses["test -s /etc/nginx/quickhost/analytics.conf"] = R.new(false, "", "")
+    @deployer.reconfigure("old")
+    assert_includes @remote.log.join("\n"), "kamal-proxy deploy qh-old"
+    assert @deployer.counter_missing
+    refute @deployer.counted
+    assert_includes @out.string, "won't show on the dashboard until you redeploy"
+  end
+
+  def test_site_info_reads_counter_from_labels_and_env
+    data = JSON.parse(inspect_json("blog", "1", { "quickhost.counter" => "1" }))
+    data[0]["Config"]["Env"] = ["PATH=/bin", "QH_ANALYTICS=https://stats.x.com"]
+    info = Quickhost::SiteInfo.from_inspect(data[0])
+    assert info.counter_ready?
+    assert info.counted?
+    assert_equal "https://stats.x.com", info.counter
+    old = Quickhost::SiteInfo.from_inspect(JSON.parse(inspect_json("blog", "1"))[0])
+    refute old.counter_ready?
+    refute old.counted?
+  end
+
   def test_remove
     @remote.responses["ps -a --filter label=quickhost.site=blog"] = R.new(true, "qh-blog-1\n", "")
     @remote.responses["image ls quickhost/blog"] = R.new(true, "1\n", "")
@@ -483,6 +551,25 @@ class PrivateBuildTest < Minitest::Test
     assert_equal %(auth_basic "Private site";\nauth_basic_user_file #{dir}/htpasswd;\n), File.read(File.join(dir, "auth.conf"))
     assert system({ "QH_AUTH" => nil }, "sh", "-c", script)
     refute File.exist?(File.join(dir, "auth.conf")), "restarting without a password makes the site public again"
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+
+  def test_start_script_adds_and_removes_the_visitor_counter
+    dir = Dir.mktmpdir("qh-counter-")
+    script = Quickhost::BuildContext::AUTH_SCRIPT.gsub(Quickhost::BuildContext::AUTH_DIR, dir)
+    conf = File.join(dir, "analytics.conf")
+    assert system({ "QH_ANALYTICS" => "https://stats.example.com" }, "sh", "-c", script)
+    text = File.read(conf)
+    assert_includes text, "sub_filter_once on;"
+    assert_includes text, %(sub_filter '</head>' '<script>window.goatcounter={path:function(p){return location.host+p}}</script>)
+    assert_includes text, %(<script data-goatcounter="https://stats.example.com/count" async src="https://stats.example.com/count.js"></script></head>';)
+    refute File.exist?(File.join(dir, "auth.conf")), "counting doesn't make a site private"
+
+    assert system({ "QH_ANALYTICS" => "https://x.com/'; evil" }, "sh", "-c", script, err: File::NULL)
+    refute File.exist?(conf), "anything but a plain URL is ignored"
+    assert system({ "QH_ANALYTICS" => nil }, "sh", "-c", script)
+    refute File.exist?(conf)
   ensure
     FileUtils.rm_rf(dir)
   end
@@ -685,6 +772,12 @@ class HubTest < Minitest::Test
     assert_equal %w[diary.whittleadams.com map.whittleadams.com], hub.entries.map(&:host).sort
   end
 
+  def test_analytics_dashboard_stays_off_the_hub
+    table = TABLE + "\e[1;34mqh-analytics\e[0m                \e[mstats.whittleadams.com\e[0m                             \e[m/\e[0m     \e[mqh-analytics:8080\e[0m   \e[mrunning\e[0m  \e[myes\e[0m  \n"
+    hub = OfflineHub.new(config: config, deployer: nil, routes_from: FakeRoutes.new(table), out: StringIO.new)
+    refute_includes hub.entries.map(&:host), "stats.whittleadams.com"
+  end
+
   def test_hub_sites_overrides_wording
     sites = { "map" => { "title" => "Minecraft Map", "description" => "Live 3D map" },
               "qh-oaat" => { "description" => "" },
@@ -712,5 +805,129 @@ class HubTest < Minitest::Test
     refute_includes html, "sites.whittleadams.com\""
     assert_includes html, "3 sites · 2 up"
     assert_includes html, %(href="https://oaat.whittleadams.com")
+  end
+end
+
+class AnalyticsServiceTest < Minitest::Test
+  include Helpers
+  R = Quickhost::Remote::Result
+
+  def setup
+    @remote = FakeRemote.new
+    @out = StringIO.new
+    @service = Quickhost::AnalyticsService.new(config: config, remote: @remote, out: @out)
+  end
+
+  def test_first_start_runs_routes_and_creates_a_login
+    @remote.responses["db show site"] = R.new(false, "", "not found")
+    @service.start(host: "stats.whittleadams.com", email: "me@example.com")
+    log = @remote.log.join("\n")
+    run = @remote.log.find { |c| c.start_with?("docker run") }
+    assert_includes run, "--name qh-analytics --network kamal --restart unless-stopped"
+    assert_includes run, "--label quickhost.analytics.host=stats.whittleadams.com"
+    assert_includes run, "-v qh-analytics-data:/home/goatcounter/goatcounter-data"
+    assert_includes run, "arp242/goatcounter:2.7.0 serve -automigrate -listen :8080 -tls http"
+    assert_includes log, "kamal-proxy deploy qh-analytics --target qh-analytics:8080 --host stats.whittleadams.com " \
+                         "--health-check-path /status --tls"
+    create = @remote.log.find { |c| c.include?("db create site") }
+    assert_includes create, "docker exec -i qh-analytics sh -c"
+    assert_includes create, "-vhost stats.whittleadams.com -user.email me@example.com -user.password \"$(cat)\""
+    email, password = @service.credentials
+    assert_equal "me@example.com", email
+    refute_includes log, password, "the password never appears on a command line"
+  end
+
+  def test_restart_keeps_the_existing_login
+    @service.start(host: "stats.whittleadams.com")
+    assert_nil @service.credentials
+    refute @remote.log.any? { |c| c.include?("db create site") }
+  end
+
+  def test_moving_renames_the_site_instead_of_making_a_new_one
+    @remote.responses["quickhost.analytics.host"] = R.new(true, "running|stats.whittleadams.com\n", "")
+    @remote.responses["db show site -find metrics.whittleadams.com"] = R.new(false, "", "")
+    @service.start(host: "metrics.whittleadams.com")
+    log = @remote.log.join("\n")
+    assert_includes log, "db update site -find stats.whittleadams.com -vhost metrics.whittleadams.com"
+    refute_includes log, "db create site"
+    assert_nil @service.credentials
+  end
+
+  def test_refused_route_removes_the_container
+    @remote.responses["kamal-proxy deploy"] = R.new(false, "", "host is used by another service")
+    assert_raises(Quickhost::Error) { @service.start(host: "stats.whittleadams.com") }
+    assert_equal "docker rm -f qh-analytics", @remote.log.last
+  end
+
+  def test_rejects_bad_email_and_short_password
+    assert_raises(Quickhost::Error) { @service.start(host: "s.x.com", email: "nope") }
+    assert_raises(Quickhost::Error) { @service.start(host: "s.x.com", password: "short") }
+    assert_empty @remote.log
+  end
+
+  def test_url_only_when_running
+    assert_nil @service.url
+    @remote.responses["quickhost.analytics.host"] = R.new(true, "exited|stats.whittleadams.com\n", "")
+    assert_nil @service.url
+    @remote.responses["quickhost.analytics.host"] = R.new(true, "running|stats.whittleadams.com\n", "")
+    assert_equal "https://stats.whittleadams.com", @service.url
+  end
+end
+
+class TrafficTest < Minitest::Test
+  def line(host:, service:, path: "/", status: 200, type: "text/html", ip: "1.1.1.1", method: "GET",
+           ua: "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0")
+    %(2026-12-01T09:14:20Z ) + JSON.generate(
+      time: "2026-12-01T09:14:20Z", level: "INFO", msg: "Request", host: host, port: 443, path: path,
+      status: status, service: service, method: method, resp_content_type: type, client_addr: ip, user_agent: ua
+    )
+  end
+
+  def traffic(lines) = Quickhost::Traffic.new(lines.map { |l| Quickhost::Traffic::Request.from_log(l) })
+
+  def test_splits_people_from_bots_and_scanners
+    t = traffic([
+      line(host: "blog.x.com", service: "qh-blog"),
+      line(host: "blog.x.com", service: "qh-blog", path: "/about", ip: "2.2.2.2"),
+      line(host: "blog.x.com", service: "qh-blog", path: "/style.css", type: "text/css"),
+      line(host: "blog.x.com", service: "qh-blog", ua: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"),
+      line(host: "blog.x.com", service: "qh-blog", path: "/.env", status: 404, type: "text/html"),
+      line(host: "blog.x.com", service: "qh-blog", ua: ""),
+      line(host: "stats.x.com", service: "qh-analytics", path: "/count"),
+      line(host: "1.2.3.4:80", service: "", path: "/SDK/webLanguage", status: 404),
+      "not json at all",
+      %({"msg":"Something else"})
+    ])
+    rows = t.rows
+    assert_equal ["blog"], rows.map(&:site), "the dashboard's own counter requests aren't a site"
+    blog = rows.first
+    assert_equal 6, blog.requests
+    assert_equal 2, blog.page_views
+    assert_equal 2, blog.visitors
+    assert_equal 3, blog.bot_requests
+    assert_equal({ "(no user agent)" => 1, "Googlebot" => 1, "scanner" => 1 }, blog.bots.to_h)
+    assert_equal({ "/.env" => 1 }, blog.probes.to_h)
+    assert_equal 1, t.unrouted.size
+  end
+
+  def test_bot_names_and_filters
+    req = ->(ua) { Quickhost::Traffic::Request.new(ua: ua, path: "/", status: 200, method: "GET", type: "text/html") }
+    assert_equal "HeadlessChrome", req["Mozilla/5.0 (X11) AppleWebKit/537.36 HeadlessChrome/142.0 Safari/537.36"].bot_name
+    assert_equal "curl", req["curl/8.5.0"].bot_name
+    assert_equal "python-requests", req["python-requests/2.31"].bot_name
+    assert_equal "GPTBot", req["Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2)"].bot_name
+    refute req["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile Safari/604.1"].bot?
+
+    t = traffic([line(host: "blog.x.com", service: "qh-blog"), line(host: "api.x.com", service: "api-web")])
+    assert_equal ["api-web"], t.rows(name: "api").map(&:site), "Kamal apps by subdomain"
+    assert_equal ["blog"], t.rows(name: "blog").map(&:site)
+    assert_equal ["blog"], t.rows(name: "blog.x.com").map(&:site)
+  end
+
+  def test_windows
+    assert_equal 86_400, Quickhost::Traffic.parse_window("24h")
+    assert_equal 7 * 86_400, Quickhost::Traffic.parse_window("7d")
+    assert_equal 5400, Quickhost::Traffic.parse_window("90m")
+    assert_raises(Quickhost::Error) { Quickhost::Traffic.parse_window("soon") }
   end
 end

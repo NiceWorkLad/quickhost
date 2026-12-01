@@ -13,7 +13,7 @@ module Quickhost
     attr_reader :name, :root, :options
 
     # options (all optional; CLI flags beat .quickhost.yml):
-    #   name, domain, build, dir, spa, node_image, private, auto
+    #   name, domain, build, dir, spa, node_image, private, auto, analytics
     def initialize(root:, config:, options: {}, fallback_name: nil)
       @root = File.expand_path(root)
       @config = config
@@ -30,7 +30,10 @@ module Quickhost
     # Full public hostname. --domain is used as-is (e.g. "example.com" or "blog.example.com").
     def host
       domain = options["domain"].to_s.strip.downcase
-      host = domain.empty? ? "#{name}.#{@config.base_domain}" : domain
+      self.class.check_host!(domain.empty? ? "#{name}.#{@config.base_domain}" : domain)
+    end
+
+    def self.check_host!(host)
       unless host.match?(/\A(?=.{1,253}\z)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\z/)
         raise Error, "#{host.inspect} is not a valid hostname"
       end
@@ -52,6 +55,7 @@ module Quickhost
     # true / false when a flag or .quickhost.yml says so; nil means "leave it as it is now".
     def private = tri_state("private")
     def auto = tri_state("auto")
+    def analytics = tri_state("analytics")
 
     # The flags this deploy was given, so an auto-update can repeat it.
     def persisted_options = @flags.slice(*PERSISTED)

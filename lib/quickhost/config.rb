@@ -16,7 +16,8 @@ module Quickhost
       "auto_interval"   => 300,                    # seconds between the updater's checks for new commits
       "hub_name"        => "sites",                # `quickhost hub` lands on <hub_name>.<base_domain>
       "hub_hide"        => [],                     # sites to leave off the hub: name, host, or subdomain
-      "hub_sites"       => {}                      # per-site hub wording: { map: { title:, description: } }
+      "hub_sites"       => {},                     # per-site hub wording: { map: { title:, description: } }
+      "analytics_name"  => "stats"                 # `quickhost analytics start` lands on <analytics_name>.<base_domain>
     }.freeze
 
     ENV_KEYS = DEFAULTS.keys.to_h { |k| [k, "QUICKHOST_#{k.upcase}"] }.freeze

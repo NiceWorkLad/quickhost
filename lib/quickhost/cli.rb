@@ -24,6 +24,12 @@ module Quickhost
         quickhost auto stop | logs [-f]
         quickhost update [NAME...] [--force]    Check for new commits now and redeploy what changed
 
+        quickhost analytics                     Visitor dashboard: is it running, and which sites it counts?
+        quickhost analytics start [--name stats] [--email E] [--password PW]   Install / restart it
+        quickhost analytics on|off NAME         Count a site's visitors or not
+        quickhost analytics open | password | stop
+        quickhost traffic [NAME] [--since 24h]  All requests, people vs bots, from kamal-proxy's log
+
         quickhost hub [--name NAME] [--out FILE] [--dry-run]
         quickhost doctor
         quickhost init [--server user@host] [--base-domain example.com]
@@ -38,16 +44,17 @@ module Quickhost
             --private          Ask visitors for a password (--password PW, --user USER; or one is generated)
             --public           Stop asking for a password
             --auto, --no-auto  Redeploy by itself when the branch gets new commits (needs `auto start` once)
+            --no-analytics     Leave this site off the visitor dashboard (--analytics to count it again)
             --dry-run          Print the server commands without running them
         -v, --verbose          Stream the full Docker build log
 
-      Private and auto-update settings stick: later deploys keep them unless you pass the opposite flag.
+      Private, auto-update and analytics settings stick: later deploys keep them unless you pass the opposite flag.
 
       hub builds a link page of every site kamal-proxy routes (quickhost sites and Kamal apps)
       and deploys it to <hub_name>.<base_domain> (default: sites). --out FILE only writes the page.
       Hide sites with `hub_hide:` in the config file.
 
-      Per-repo defaults can live in .quickhost.yml (name, domain, build, dir, spa, node_image, private, auto).
+      Per-repo defaults can live in .quickhost.yml (name, domain, build, dir, spa, node_image, private, auto, analytics).
       Config: #{Config.default_path}
     TXT
 
@@ -71,6 +78,8 @@ module Quickhost
       when "public"            then set_public(argv)
       when "auto"              then auto(argv)
       when "update"            then update(argv)
+      when "analytics", "stats" then analytics(argv)
+      when "traffic"           then traffic(argv)
       when "logs"              then logs(argv)
       when "rollback"          then rollback(argv)
       when "remove", "rm"      then remove(argv)
@@ -109,6 +118,7 @@ module Quickhost
         o.on("--password PW") { |v| password = v }
         o.on("--user USER") { |v| user = v }
         o.on("--[no-]auto") { |v| opts[:auto] = v }
+        o.on("--[no-]analytics") { |v| opts[:analytics] = v }
         o.on("--dry-run") { dry_run = true }
         o.on("-v", "--verbose") { verbose = true }
       end.parse!(argv)
@@ -159,9 +169,9 @@ module Quickhost
       else
         rows = infos.map do |i|
           [i.name, "#{scheme}://#{i.host}", i.tag.to_s, age(i.deployed_at), i.state,
-           i.meta.private? ? "private" : "public", auto_word(i.meta)]
+           i.meta.private? ? "private" : "public", auto_word(i.meta), stats_word(i)]
         end
-        table(%w[NAME URL VERSION DEPLOYED STATE ACCESS AUTO], rows)
+        table(%w[NAME URL VERSION DEPLOYED STATE ACCESS AUTO STATS], rows)
         following = infos.count { |i| i.meta.auto? }
         if following.positive? && !updater(config).status.running?
           @out.puts "\n⚠ Auto-updates are on for #{following} #{following == 1 ? 'site' : 'sites'} but the updater " \
@@ -185,10 +195,12 @@ module Quickhost
       route = Hub.parse_routes(d.proxy_list).find { |r| r[:service] == "#{Site::SERVICE_PREFIX}#{info.name}" }
       code, _body = Probe.get("#{url}/")
       up = meta.auto? ? updater(config).status : nil
+      dashboard = d.analytics_url
 
       if json
         @out.puts JSON.pretty_generate(info.to_h(scheme).merge(
-          responds: code, route: route && route[:state], versions: versions, updater_running: up&.running?
+          responds: code, route: route && route[:state], versions: versions, updater_running: up&.running?,
+          dashboard: dashboard
         ))
         return 0
       end
@@ -213,6 +225,7 @@ module Quickhost
         ["Source", meta.repo ? "#{meta.source_label}#{meta.revision ? " @ #{meta.revision}" : ''}" : "local folder#{meta.revision ? " @ #{meta.revision}" : ''}"],
         ["Access", meta.private? ? "private (user: #{meta.user})" : "public"],
         ["Auto-update", auto_line],
+        ["Visitors", counter_line(info, dashboard)],
         ["Route", route ? "#{route[:service]} → #{route[:state]}" : "✗ not in kamal-proxy's routes"],
         ["Versions", versions.map { |t| t == info.tag ? "#{t}  ← live" : t }.join("\n" + " " * 15)]
       ]
@@ -226,7 +239,10 @@ module Quickhost
       name = argv.shift or raise Error, "Usage: quickhost open NAME"
       config = Config.load
       info = deployer(config).site_info(name) or raise Error, "No site named #{Site.sanitize(name)}. See: quickhost list"
-      url = "#{config.tls ? 'https' : 'http'}://#{info.host}"
+      open_url("#{config.tls ? 'https' : 'http'}://#{info.host}")
+    end
+
+    def open_url(url)
       opener = [%w[wslview], %w[explorer.exe], %w[open], %w[xdg-open]].find do |cmd|
         next false if cmd == %w[explorer.exe] && !File.exist?("/proc/sys/fs/binfmt_misc/WSLInterop")
 
@@ -359,6 +375,187 @@ module Quickhost
       outcomes.any? { |o| o.result == :failed } ? 1 : 0
     end
 
+    def analytics(argv)
+      sub = argv.first.to_s.start_with?("-") ? nil : argv.shift
+      config = Config.load
+      service = analytics_service(config)
+      case sub
+      when nil, "status" then analytics_status(config, service)
+      when "start", "setup"
+        name = nil
+        domain = nil
+        email = nil
+        password = ENV["QUICKHOST_PASSWORD"]
+        OptionParser.new do |o|
+          o.on("-n", "--name NAME") { |v| name = v }
+          o.on("-d", "--domain HOST") { |v| domain = v }
+          o.on("--email EMAIL") { |v| email = v }
+          o.on("--password PW") { |v| password = v }
+        end.parse!(argv)
+        # Without --name/--domain a restart stays where it is.
+        host = if domain then domain.strip.downcase
+               elsif name then "#{Site.sanitize(name)}.#{config.base_domain}"
+               else service.status.host || "#{Site.sanitize(config.analytics_name)}.#{config.base_domain}"
+               end
+        Site.check_host!(host)
+        deployer(config).preflight!
+        service.start(host: host, email: email, password: password)
+        url = "#{service.scheme}://#{host}"
+        @out.puts "\n✓ Visitor dashboard live at #{url}"
+        if service.credentials
+          login, pw = service.credentials
+          @out.puts "  Log in with  email: #{login}  password: #{pw}"
+          @out.puts "  This password is shown only now. `quickhost analytics password` sets a new one." unless password
+        else
+          @out.puts "  Log in as #{service.login_email} (same password as before)"
+        end
+        @out.puts
+        refresh_counters(config)
+        up = updater(config).status
+        if up.running? && up.version != VERSION
+          @out.puts "\n⚠ The updater is quickhost #{up.version}, which doesn't know about the dashboard: sites it " \
+                    "redeploys would stop being counted. Update it with: quickhost auto start"
+        end
+      when "stop"
+        raise Error, "The dashboard isn't installed." unless service.status.installed?
+
+        service.stop
+        @out.puts "✓ Dashboard stopped. Its data is kept in the #{AnalyticsService::VOLUME} volume; " \
+                  "`quickhost analytics start` brings it back."
+        refresh_counters(config)
+      when "on", "off"
+        name = argv.shift or raise Error, "Usage: quickhost analytics #{sub} NAME"
+        d = deployer(config)
+        info = d.site_info(name) or raise Error, "No site named #{Site.sanitize(name)}. See: quickhost list"
+        if info.meta.analytics? == (sub == "on") && info.counter == wanted_counter(info, d.analytics_url)
+          @out.puts "Visitor counting is already #{sub} for #{info.name}."
+        else
+          d.reconfigure(name, analytics: sub == "on")
+          @out.puts "\n✓ Visitor counting #{sub} for #{info.name}"
+        end
+        @out.puts "  ⚠ The dashboard isn't running, so nothing is counted yet. Start it with: quickhost analytics start" if sub == "on" && d.analytics_url.nil?
+      when "password"
+        password = ENV["QUICKHOST_PASSWORD"]
+        OptionParser.new { |o| o.on("--password PW") { |v| password = v } }.parse!(argv)
+        login, pw = service.reset_password(password)
+        @out.puts "✓ New dashboard login  email: #{login}  password: #{pw}"
+      when "open"
+        url = service.url or raise Error, "The dashboard isn't running. Start it with: quickhost analytics start"
+        open_url(url)
+      else
+        raise Error, "Unknown: quickhost analytics #{sub}. Use: analytics [status] | start | stop | on NAME | off NAME | open | password"
+      end
+      0
+    end
+
+    def analytics_status(config, service)
+      st = service.status
+      if st.running?
+        @out.puts "Dashboard: ON — #{service.scheme}://#{st.host} (log in as #{service.login_email})"
+      elsif st.installed?
+        @out.puts "Dashboard: OFF — installed on #{config.server} but #{st.state}. Restart it with: quickhost analytics start"
+      else
+        @out.puts "Dashboard: OFF — not installed. Set it up with: quickhost analytics start"
+      end
+      url = st.running? ? "#{service.scheme}://#{st.host}" : nil
+      infos = deployer(config).sites
+      return 0 if infos.empty?
+
+      @out.puts
+      table(%w[SITE VISITORS], infos.map { |i| [i.name, counter_line(i, url)] })
+      if url && infos.any? { |i| i.running? && i.counter_ready? && i.counter != wanted_counter(i, url) }
+        @out.puts "\nSome sites haven't picked up the dashboard yet. Run: quickhost analytics start"
+      end
+      0
+    end
+
+    def traffic(argv)
+      window = "24h"
+      json = false
+      OptionParser.new do |o|
+        o.on("--since TIME") { |v| window = v }
+        o.on("--json") { json = true }
+      end.parse!(argv)
+      name = argv.shift
+      seconds = Traffic.parse_window(window)
+      config = Config.load
+      log = Traffic.fetch(Remote.new(config.server, out: @out), config, seconds)
+      rows = log.rows(name: name)
+      raise Error, "No requests for #{name} in the last #{window}" if name && rows.empty?
+
+      first = log.first_time
+      short = first && first > Time.now - seconds + 3600
+      if json
+        @out.puts JSON.pretty_generate(window: window, from: first&.utc&.iso8601, sites: rows.map(&:to_h),
+                                       unrouted: log.unrouted.size)
+        return 0
+      end
+
+      @out.puts "Last #{window}#{short ? " (kamal-proxy's log only goes back to #{first.utc.strftime('%-d %b %H:%M')} UTC)" : ''}"
+      @out.puts
+      table(["SITE", "PAGE VIEWS", "VISITORS", "BOT REQUESTS", "TOP BOTS"], rows.map do |r|
+        [r.site, r.page_views, r.visitors, r.bot_requests, r.bots.first(3).map { |b, n| "#{b} #{n}" }.join(", ")]
+      end)
+      if name && (r = rows.first)
+        @out.puts "\nTop pages (people)"
+        r.pages.first(10).each { |path, n| @out.puts "  #{n.to_s.rjust(6)}  #{path}" }
+        @out.puts "\nBots and scanners"
+        r.bots.first(15).each { |bot, n| @out.puts "  #{n.to_s.rjust(6)}  #{bot}" }
+        unless r.probes.empty?
+          @out.puts "\nWhat scanners looked for"
+          r.probes.first(10).each { |path, n| @out.puts "  #{n.to_s.rjust(6)}  #{path}" }
+        end
+      end
+      unless name
+        n = log.unrouted.size
+        @out.puts "\n#{n} more #{n == 1 ? "request wasn't" : "requests weren't"} for any site " \
+                  "(scanners trying the server's IP or random hosts)." if n.positive?
+      end
+      dashboard = deployer(config).analytics_url
+      @out.puts "\nPeople = browser user agents loading pages, which some bots fake. " +
+                (dashboard ? "The dashboard has the exact count: #{dashboard}" : "For exact counts set up the dashboard: quickhost analytics start")
+      0
+    end
+
+    # Restarts every site whose counter doesn't match the dashboard (it just started, moved or
+    # stopped). Same version, no rebuild; kamal-proxy switches over without dropping requests.
+    def refresh_counters(config)
+      d = deployer(config)
+      url = d.analytics_url
+      running = d.sites.select(&:running?)
+      old = running.select { |i| url && i.meta.analytics? && !i.counter_ready? }
+      todo = running.select { |i| i.counter_ready? && i.counter != wanted_counter(i, url) }
+      unless todo.empty?
+        @out.puts "→ #{url ? 'Counting visitors on' : 'Removing the counter from'} #{todo.size} #{todo.size == 1 ? 'site' : 'sites'}"
+        todo.each do |i|
+          d.reconfigure(i.name)
+        rescue Error => e
+          @out.puts "✗ #{i.name}: #{e.message.lines.first.strip}"
+        end
+      end
+      return if old.empty?
+
+      @out.puts "\n⚠ Built before quickhost could count visitors, so not counted until redeployed: #{old.map(&:name).join(', ')}"
+    end
+
+    # The dashboard URL a site should report to: nil when it's off or there's no dashboard.
+    def wanted_counter(info, url) = info.meta.analytics? ? url : nil
+
+    def counter_line(info, url)
+      if !info.meta.analytics? then "off — turn on with: quickhost analytics on #{info.name}"
+      elsif url.nil? then "-"
+      elsif !info.counter_ready? then "not counted — built before quickhost 0.4; redeploy it"
+      elsif info.counter == url then "counted"
+      else "not yet — run: quickhost analytics start"
+      end
+    end
+
+    def stats_word(info)
+      return "off" unless info.meta.analytics?
+
+      info.counted? ? "on" : "-"
+    end
+
     def logs(argv)
       follow = false
       tail = 100
@@ -477,6 +674,7 @@ module Quickhost
       elsif meta.private?
         @out.puts "  Private — same login as before (user: #{meta.user})"
       end
+      @out.puts "  Visitors counted on #{deployer.analytics_url}" if deployer.counted
       return unless meta.auto?
 
       @out.puts "  Auto-updates on — following #{meta.source_label}"
@@ -511,6 +709,10 @@ module Quickhost
       ([header] + rows).each do |row|
         @out.puts row.each_with_index.map { |cell, i| cell.to_s.ljust(widths[i]) }.join("  ").rstrip
       end
+    end
+
+    def analytics_service(config)
+      AnalyticsService.new(config: config, remote: Remote.new(config.server, out: @out), out: @out)
     end
 
     def updater(config)
